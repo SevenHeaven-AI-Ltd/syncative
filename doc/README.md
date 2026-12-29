@@ -15,6 +15,7 @@ For users, see the [README](../README.md) and the [privacy policy](../PRIVACY.md
   - [Making a release](packaging/release.md): APK, AppImage, Nix, the Android forks, AppImageHub
   - [Snap](packaging/snap.md)
 - **Providers**
+  - [Proton Drive](providers/proton.md): app version, sign-in through the browser and with the password, refused sign-ins
   - [MEGA](providers/mega.md): research notes, plan and progress of the beta provider
   - [ownCloud, Filen, Koofr, Jottacloud](providers/new-providers.md): research notes and plan for four beta providers
   - [OneDrive](providers/onedrive.md): sign-in, change log, what is untested
