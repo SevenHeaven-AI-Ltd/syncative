@@ -65,6 +65,14 @@ impl BackendClient for ClientRouter {
     ) -> Result<Option<RemoteItem>, String> {
         self.pick(remote).stat(remote, path, cancel)
     }
+    fn stat_file(
+        &self,
+        remote: &str,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<RemoteItem>, String> {
+        self.pick(remote).stat_file(remote, path, cancel)
+    }
     fn list(
         &self,
         remote: &str,
@@ -142,9 +150,6 @@ impl BackendClient for ClientRouter {
     }
     fn needs_reauth(&self, remote: &str) -> bool {
         self.pick(remote).needs_reauth(remote)
-    }
-    fn uses_shared_oauth_client(&self, remote: &str) -> bool {
-        self.pick(remote).uses_shared_oauth_client(remote)
     }
     fn config(&self, remote: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
         self.pick(remote).config(remote)

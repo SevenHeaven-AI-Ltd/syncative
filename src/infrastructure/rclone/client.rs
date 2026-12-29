@@ -219,6 +219,17 @@ impl BackendClient for LibrcloneClient {
             .map_err(|err| err.error)
     }
 
+    fn stat_file(
+        &self,
+        remote: &str,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<RemoteItem>, String> {
+        rpc::sync::stat_file(remote, path, cancel)
+            .map(|opt| opt.map(map_item))
+            .map_err(|err| err.error)
+    }
+
     fn list(
         &self,
         remote: &str,
@@ -365,17 +376,6 @@ impl BackendClient for LibrcloneClient {
 
     fn is_offline(&self, err: &str) -> bool {
         crate::infrastructure::errors::is_offline(err)
-    }
-
-    fn uses_shared_oauth_client(&self, remote: &str) -> bool {
-        let Some(config) = self.config(remote) else {
-            return false;
-        };
-        config.get("type").and_then(|v| v.as_str()) == Some("drive")
-            && config
-                .get("client_id")
-                .and_then(|v| v.as_str())
-                .is_none_or(str::is_empty)
     }
 
     /// A remote without its token or password, e.g. one imported from a settings file, waits for the user to sign in.
