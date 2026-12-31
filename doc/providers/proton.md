@@ -52,6 +52,39 @@ What happens when the signer can't be checked, e.g. as their account is gone:
 
 Before that, only the keys of the drive's own address counted, and one item signed with another key failed its folder with "Signature Verification Error: No matching signature". gopenpgp says that only for a signature inside an encrypted message, which here means a name; a detached one, as on a node key, gives "Invalid signature".
 
+## Folders others share with the user
+
+A folder that another account owns and shares is synced like any other, once the user has accepted the invitation in Proton. The picker offers them under *Shared with me*, as `<name> (<owner's address>)`. The protocol follows Proton's SDK ([sharing](https://github.com/ProtonDriveApps/sdk/tree/main/client/js/src/internal/sharing), [shares](https://github.com/ProtonDriveApps/sdk/tree/main/client/js/src/internal/shares)).
+
+**The view** (`src/go/proton/drive/shared.go`): `Session.View` gives a second `Session` whose drive is the shared folder. It uses the sign-in and the address keys of the first one and has its own share key, volume, caches and signing address.
+
+- `GET /drive/v2/sharedwithme` lists the shares, `GET /drive/shares/<share>` gives one with this account's `Memberships` (`Permissions` 4 view, 6 edit, 22 admin). Shared files, albums and Proton's documents are left out.
+- The share's passphrase is encrypted to the address the folder is shared with and signed by its owner (`Creator`). A signature that can't be checked is refused, as for a node key.
+- The shared folder's own link is the root, whatever parent it names: its key and name are encrypted to the share's key.
+- Everything written is signed with the address the folder is shared with, not the owner's.
+- After an upload the older versions stay: they are the owner's. An unfinished upload in the way is removed only if this session or the user's address made it, or when it is older than 12 hours and Proton names nobody. If Proton never names the maker of an unfinished version, one that Syncative left when it was closed in the middle of an upload blocks that file for those 12 hours.
+
+**The path** (`src/go/proton/rclonefs/shared.go`): `Shared with me/<name> (<owner's address>)/…`.
+
+- *Shared with me* is in no listing of the drive. Otherwise a sync folder of the whole drive would download everything anybody shares, and delete it again when a share ends. The picker adds it, and it can't be a sync folder itself, nor take files or folders. A folder of the user's own by that name goes first and hides it.
+- Two folders of the same name and owner get the start of their share's ID appended, ` [xxxxxxxx]`. The short name then fits both and gives an error, so a sync folder can't switch to the other one unnoticed.
+- Moves between the drive and a shared folder, or between two of them, are copies: Proton moves only within one.
+
+**Losing it:** a folder that is withdrawn, trashed or renamed by its owner shows "Remote folder not found", and nothing local is deleted. It never lists as empty. The owner's change log needn't mention a withdrawn folder, so the share is also asked for once a minute, which brings changed rights too.
+
+**View only:** changes are refused before anything is sent, with a message that suggests edit access or a *Local backup*.
+
+**Refused or failed:** only the codes 2501 (doesn't exist) and 2011 (no permission) mean that something is gone or outside. Their HTTP status, 422, also comes with a CAPTCHA or a blocked client, and "gone" can delete local files. Everything else is an error that ends the pass.
+
+**Changes:** each shared folder follows the event log of its owner's volume, with a cursor of its own. That log also names items of other folders the owner shares with the user. An item counts as outside only when the folders above it lead to another root, or when the event names another share and Proton refuses the folder above; anything unclear makes the pass list.
+
+**Not tried against Proton yet:** all of this is tested only with a server of our own (`src/go/proton/rclonefs/fakedrive_test.go`). To check with two throwaway accounts, first with `protonctl` ([testing.md](../development/testing.md#checklist-for-a-remote)):
+
+- the `/drive/shares/<share>/…` requests for links, listings, uploads and new folders as a member
+- `GET /drive/volumes/<volume>/events/…` for the owner's volume; if Proton refuses it, every pass lists the folder
+- which code a withdrawn folder gives, if not 2501 or 2011: the sync then stops all the same, but shows Proton's message instead of "Remote folder not found"
+- whether an unfinished version names its maker (`SignatureEmail` in the list of revisions)
+
 ## Listing a folder
 
 `ListChildren` in `src/go/proton/extras/links.go` asks for `GET /drive/shares/<share>/folders/<link>/children`.

@@ -38,6 +38,7 @@ One answer per remote:
 
 - The sync folders of a remote ask one after the other in a pass and share one answer: an answer up to 3 s old stands in for the request (`AnswerReuse` in `src/go/rclone/call.go`). The window is shorter than the shortest interval (5 s), so every pass asks at least once.
 - Proton, OneDrive, MEGA, Filen, Koofr, Jottacloud, Google Drive, Dropbox: the change log covers the whole remote, so a quiet pass makes one request for all folders. A folder whose cursor stayed behind gets the kept answers since its cursor.
+- Proton folders that others share with the user are the exception: each asks the log of its owner's volume, with its own answers (`FolderLogs` in `src/go/rclone/changes/changes.go`, [proton.md](../providers/proton.md#folders-others-share-with-the-user)).
 - Nextcloud: the server renews the root's ETag with every change below it, also for a change by the owner of a folder shared with the user (tested on Nextcloud 34); ownCloud Classic 10.16 and Infinite Scale 8.2 do the same for changes of the user's own files, Infinite Scale a moment after the change. A pass asks the root's ETag once; a folder whose ETag was read under the root's current ETag skips its own request (`tagGate` in `src/go/rclone/dav/tags.go`). A quiet pass makes one request, a pass with changes one more than without the gate.
 - Every ETag request goes through one HTTP client, so its connection stays open between passes.
 
