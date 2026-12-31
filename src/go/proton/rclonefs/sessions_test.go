@@ -65,8 +65,14 @@ func signIn(t *testing.T, remote, uid, refresh string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	signInWith(t, remote, string(text))
+}
+
+// signInWith is signIn for a session of the caller's.
+func signInWith(t *testing.T, remote, session string) {
+	t.Helper()
 	config.FileSetValue(remote, "type", TypeName)
-	if err := config.SetValueAndSave(remote, SessionOption, string(text)); err != nil {
+	if err := config.SetValueAndSave(remote, SessionOption, session); err != nil {
 		t.Fatal(err)
 	}
 	Forget(remote)

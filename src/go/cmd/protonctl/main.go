@@ -7,6 +7,8 @@
 //	protonctl SESSION trash PATH         move an item to the trash
 //	protonctl SESSION mv PATH NEWPATH    rename or move an item (NEWPATH's folder must exist)
 //	protonctl SESSION restore PATH       restore an item from the trash, back to PATH
+//	protonctl SESSION shared             the folders other accounts share with this one: share ID, name, owner
+//	protonctl SESSION in SHAREID ls /    any of the commands above in such a folder; PATH starts at the folder
 //
 // PATH starts at the drive's root ("/Photos/a.txt"). SESSION is a JSON file with the session (uid, access_token, refresh_token, salted_key_pass), the value `session` of the remote's section in Syncative's rclone config. Renewed tokens are written back to that file. Don't use a session while Syncative uses it: a renewal by one signs the other out.
 package main
@@ -22,8 +24,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 4 {
-		fail(fmt.Errorf("usage: protonctl SESSION ls|tree|put|mkdir|trash|mv|restore ARGS"))
+	if len(os.Args) < 3 {
+		fail(fmt.Errorf("usage: protonctl SESSION ls|tree|put|mkdir|trash|mv|restore|shared|in ARGS"))
 	}
 	sessionPath, cmd, args := os.Args[1], os.Args[2], os.Args[3:]
 	ctx := context.Background()
@@ -108,6 +110,25 @@ func run(ctx context.Context, s *drive.Session, cmd string, args []string) error
 			}
 		}
 		return fmt.Errorf("%s: not in the trash", args[0])
+	case cmd == "shared" && len(args) == 0:
+		folders, err := s.SharedFolders(ctx)
+		if err != nil {
+			return err
+		}
+		for _, f := range folders {
+			if f.Problem != nil {
+				fmt.Printf("%s\t%v\n", f.ShareID, f.Problem)
+			} else {
+				fmt.Printf("%s\t%s\t%s\n", f.ShareID, f.Name, f.Owner)
+			}
+		}
+		return nil
+	case cmd == "in" && len(args) >= 2:
+		view, err := s.View(ctx, args[0])
+		if err != nil {
+			return err
+		}
+		return run(ctx, view, args[1], args[2:])
 	}
 	return fmt.Errorf("unknown command or wrong arguments: %s %v", cmd, args)
 }

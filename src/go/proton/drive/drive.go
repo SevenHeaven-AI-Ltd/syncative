@@ -159,12 +159,7 @@ func (s *Session) getLink(ctx context.Context, linkID string) (extras.Link, erro
 	if cached, ok := s.cachedLink(linkID); ok {
 		return cached, nil
 	}
-	link, err := extras.GetLink(ctx, s.protonextAuth(), s.mainShare.ShareID, linkID)
-	if err != nil {
-		return link, err
-	}
-	s.cacheLink(link)
-	return link, nil
+	return s.refreshLink(ctx, linkID)
 }
 
 // cachedLink returns the cached metadata of `linkID`.

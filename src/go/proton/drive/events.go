@@ -23,6 +23,8 @@ const maxEventPages = 20
 type volumeEvent struct {
 	EventType proton.LinkEventType
 	Link      extras.Link
+	// ContextShareID is the topmost share through which this account reaches the link.
+	ContextShareID string
 }
 
 // Change is one link of the event log as it is now.
@@ -112,6 +114,21 @@ func (s *Session) change(ctx context.Context, raw json.RawMessage) (Change, bool
 	s.forgetLink(link.LinkID)
 	if ev.EventType == proton.LinkEventDelete || link.State != proton.LinkStateActive {
 		return Change{LinkID: link.LinkID, ParentLinkID: link.ParentLinkID, Gone: true}, true, nil
+	}
+	if s.isView() {
+		if link.LinkID == s.RootLinkID() {
+			// The shared folder itself, e.g. renamed by its owner: a sync folder at it has to look it up again.
+			return Change{LinkID: link.LinkID, IsDir: true, ModTimeUnix: stableModTime(&link)}, true, nil
+		}
+		// The log is the owner's volume's: it also names items of other folders they share with this account.
+		inside, err := s.holds(ctx, link.ParentLinkID, ev.ContextShareID != "" && ev.ContextShareID != s.mainShare.ShareID)
+		if err != nil {
+			return Change{}, false, err
+		}
+		if !inside {
+			// Never in this folder, or moved out of it.
+			return Change{LinkID: link.LinkID, ParentLinkID: link.ParentLinkID, Gone: true}, true, nil
+		}
 	}
 	if link.ParentLinkID == "" {
 		return Change{}, false, nil

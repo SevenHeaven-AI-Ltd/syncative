@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 
 	"syncative/go/proton/extras"
 
@@ -103,6 +104,17 @@ type Session struct {
 
 	// hostURL is the API server for the calls through extras; "" for Proton's, tests set their own.
 	hostURL string
+
+	// parent is the session a view of a shared folder belongs to, whose sign-in it uses; nil for the account's own drive. See shared.go.
+	parent *Session
+	// views holds the session's views by share ID. Guarded by viewsMu.
+	viewsMu sync.Mutex
+	views   map[string]*sharedView
+	// viewOnly: this account may not change anything in the view's folder, as of shareCheckedAt. Guarded by cacheMu.
+	viewOnly       bool
+	shareCheckedAt time.Time
+	// ownDrafts are the uploads this view began, see noteDraft. Guarded by cacheMu.
+	ownDrafts map[string]struct{}
 }
 
 // RootLinkID returns the main share's root folder ID. Callers use this
@@ -229,11 +241,17 @@ func Login(ctx context.Context, p LoginParams) (*Session, error) {
 
 // Resume rebuilds a Session from a saved credential, without the password. onRenewal gets the credential each time its tokens were renewed, by whatever call, already during Resume. Proton's refresh tokens work only once, so it has to store it at once: a renewed pair that is only in memory when the process ends forces a new sign-in. For the same reason only one session may use a credential at a time.
 func Resume(ctx context.Context, cred ReusableCredential, onRenewal func(ReusableCredential)) (*Session, error) {
+	return ResumeAt(ctx, proton.DefaultHostURL, cred, onRenewal)
+}
+
+// ResumeAt is Resume with the API server at `hostURL`, for tests with a server of their own.
+func ResumeAt(ctx context.Context, hostURL string, cred ReusableCredential, onRenewal func(ReusableCredential)) (*Session, error) {
 	saltedKeyPass, err := base64.StdEncoding.DecodeString(cred.SaltedKeyPass)
 	if err != nil {
 		return nil, err
 	}
 	m := proton.New(
+		proton.WithHostURL(hostURL),
 		proton.WithAppVersion(AppVersion),
 		proton.WithTransport(extras.NewTransport()),
 	)
@@ -246,6 +264,7 @@ func Resume(ctx context.Context, cred ReusableCredential, onRenewal func(Reusabl
 		RefreshToken:  cred.RefreshToken,
 		SaltedKeyPass: cred.SaltedKeyPass,
 		onRenewal:     onRenewal,
+		hostURL:       hostURL,
 		linkCache:     make(map[string]extras.Link),
 		krCache:       make(map[string]*crypto.KeyRing),
 		attrCache:     make(map[string]*FileAttrs),
@@ -393,6 +412,9 @@ func (s *Session) AsCredential() ReusableCredential {
 //
 // Its Renew handles an expired access token: the extras package has no refresh of its own, and a 401 that reached the caller would read as a dead session and ask for a new sign-in, although the refresh token still works (the change check that starts every pass met this first after a quiet night).
 func (s *Session) protonextAuth() extras.Auth {
+	if s.isView() {
+		return s.parent.protonextAuth()
+	}
 	s.authMu.RLock()
 	defer s.authMu.RUnlock()
 	return extras.Auth{
@@ -430,6 +452,12 @@ func (s *Session) registerAuthHandler() {
 // Close tears down the session's clients and wipes unlocked keyrings
 // from memory. Safe to call multiple times.
 func (s *Session) Close() {
+	if s.isView() {
+		// The sign-in and the account's keys are the parent's.
+		s.closeDrive()
+		return
+	}
+	s.closeViews()
 	if s.userKR != nil {
 		s.userKR.ClearPrivateParams()
 		s.userKR = nil
@@ -439,6 +467,19 @@ func (s *Session) Close() {
 	}
 	s.addrKRs = nil
 	s.addrs = nil
+	s.closeDrive()
+	if s.c != nil {
+		s.c.Close()
+		s.c = nil
+	}
+	if s.m != nil {
+		s.m.Close()
+		s.m = nil
+	}
+}
+
+// closeDrive wipes the keys of the session's drive.
+func (s *Session) closeDrive() {
 	if s.mainShareKR != nil {
 		s.mainShareKR.ClearPrivateParams()
 		s.mainShareKR = nil
@@ -452,12 +493,4 @@ func (s *Session) Close() {
 	s.krCache = nil
 	s.attrCache = nil
 	s.cacheMu.Unlock()
-	if s.c != nil {
-		s.c.Close()
-		s.c = nil
-	}
-	if s.m != nil {
-		s.m.Close()
-		s.m = nil
-	}
 }

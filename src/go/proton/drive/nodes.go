@@ -201,6 +201,9 @@ func (s *Session) folderKeys(ctx context.Context, folderID string) (*crypto.KeyR
 
 // Rename gives link `linkID` the name `name` in its folder.
 func (s *Session) Rename(ctx context.Context, linkID, name string) error {
+	if err := s.requireWrite(ctx); err != nil {
+		return err
+	}
 	link, err := s.refreshLink(ctx, linkID)
 	if err != nil {
 		return err
@@ -226,6 +229,9 @@ func (s *Session) Rename(ctx context.Context, linkID, name string) error {
 
 // Move puts link `linkID` into folder `parentID` under the name `name`.
 func (s *Session) Move(ctx context.Context, linkID, parentID, name string) error {
+	if err := s.requireWrite(ctx); err != nil {
+		return err
+	}
 	link, err := s.refreshLink(ctx, linkID)
 	if err != nil {
 		return err
@@ -262,6 +268,9 @@ func (s *Session) Move(ctx context.Context, linkID, parentID, name string) error
 
 // Restore moves trashed links back where they were.
 func (s *Session) Restore(ctx context.Context, linkIDs ...string) error {
+	if err := s.requireWrite(ctx); err != nil {
+		return err
+	}
 	err := extras.RestoreLinks(ctx, s.protonextAuth(), s.volumeID, linkIDs)
 	for _, id := range linkIDs {
 		s.forgetLink(id)

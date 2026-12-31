@@ -42,6 +42,9 @@ func (s *Session) CreateFolder(ctx context.Context, parentLinkID, name string) (
 	if existing, err := s.findChildByName(ctx, parentLinkID, name, true); err == nil && existing != "" {
 		return existing, nil
 	}
+	if err := s.requireWrite(ctx); err != nil {
+		return "", err
+	}
 
 	parentLink, err := s.getLink(ctx, parentLinkID)
 	if err != nil {

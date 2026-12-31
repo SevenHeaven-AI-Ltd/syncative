@@ -58,6 +58,12 @@ type ItemLog interface {
 	ItemChangesSince(ctx context.Context, event string) (ItemChanges, error)
 }
 
+// FolderLogs is what a backend offers whose folders have different logs: Syncative's Proton backend, where a folder somebody shares with the account follows its owner's.
+type FolderLogs interface {
+	// ItemLogFor returns the log that covers folder `dir` and a key that tells it from the backend's others, "" for the main one; fs.ErrorDirNotFound when the folder is missing.
+	ItemLogFor(ctx context.Context, dir string) (log ItemLog, key string, err error)
+}
+
 // Source is how a backend reports what changed; at most one of Items and Tags is set.
 type Source struct {
 	// Items: a log by ID (OneDrive, Proton, MEGA, Filen; MEGA's starts anew with every run); the sync prefers it.
@@ -151,6 +157,18 @@ func (l *answerLog) add(cursor string, a answer) {
 	}
 }
 
+// logSeparator is in no remote's name: "remote:key" names one of several logs of a remote (FolderLogs) in `answers`.
+const logSeparator = ":"
+
+// forgetAnswers drops the answers of every log of `remote`. Call it with mu held.
+func forgetAnswers(remote string) {
+	for key := range answers {
+		if key == remote || strings.HasPrefix(key, remote+logSeparator) {
+			delete(answers, key)
+		}
+	}
+}
+
 // answersOf returns `remote`'s answer log, an empty one after its backend changed.
 func answersOf(remote string) *answerLog {
 	mu.Lock()
@@ -202,7 +220,7 @@ func backend(ctx context.Context, remote string) (fs.Fs, error) {
 		cache.Pin(f)
 	case before != f:
 		forgotten[remote]++
-		delete(answers, remote)
+		forgetAnswers(remote)
 	}
 	pinned[remote] = f
 	return f, nil
@@ -216,7 +234,20 @@ func ChangesSince(ctx context.Context, remote, dir, cursor string) (Changes, err
 	}
 	switch s := SourceOf(f, remote); {
 	case s.Items != nil:
-		return itemChangesSince(ctx, remote, s.Items, dir, cursor)
+		log, key := s.Items, ""
+		if several, ok := f.(FolderLogs); ok {
+			log, key, err = several.ItemLogFor(ctx, dir)
+			if errors.Is(err, fs.ErrorDirNotFound) {
+				return Changes{Supported: true, ByID: true}, nil
+			}
+			if err != nil {
+				return Changes{}, err
+			}
+		}
+		if key != "" {
+			remote += logSeparator + key
+		}
+		return itemChangesSince(ctx, remote, log, dir, cursor)
 	case s.Paths != nil:
 		return pathChangesSince(ctx, remote, s.Paths, dir, cursor)
 	case s.Tags:
@@ -290,7 +321,7 @@ func pathChangesSince(ctx context.Context, remote string, log PathLog, dir, curs
 	return out, nil
 }
 
-// itemChangesSince is ChangesSince for a log by ID (Proton, OneDrive). Its cursor is the last event seen and the ID of the folder at `dir`, so changes naming their folder by ID can be placed; it stays valid across restarts. The log covers the whole volume, so an answer given to one sync folder answers the others too while it is recent (rclone.AnswerReuse).
+// itemChangesSince is ChangesSince for a log by ID (Proton, OneDrive), with `remote` naming the log in `answers`. Its cursor is the last event seen and the ID of the folder at `dir`, so changes naming their folder by ID can be placed; it stays valid across restarts. The log covers the whole volume, so an answer given to one sync folder answers the others too while it is recent (rclone.AnswerReuse).
 func itemChangesSince(ctx context.Context, remote string, log ItemLog, dir, cursor string) (Changes, error) {
 	fresh := func(event string) (Changes, error) {
 		root, err := log.ChangesRoot(ctx, dir)
@@ -353,6 +384,6 @@ func Forget(remote string) {
 		delete(pinned, remote)
 	}
 	forgotten[remote]++
-	delete(answers, remote)
+	forgetAnswers(remote)
 	dav.Forget(remote)
 }

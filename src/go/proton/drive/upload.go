@@ -112,7 +112,10 @@ func (s *Session) Upload(ctx context.Context, parentLinkID, name string, in io.R
 	// as "Obsolete" on every commit, so without this every re-upload
 	// permanently grows the user's quota — which is exactly the bloat
 	// we discovered (~520 MiB across 227 files in one account).
-	s.cleanupNonActiveRevisions(ctx, linkID, revisionID)
+	// In a folder of another account the older versions are the owner's to keep or delete.
+	if !s.isView() {
+		s.cleanupNonActiveRevisions(ctx, linkID, revisionID)
+	}
 	return linkID, nil
 }
 
@@ -193,6 +196,9 @@ func (s *Session) createFileDraft(
 		log.Printf("[proton-native] pre-flight found active link for %q: linkID=%s — skipping CreateFile", name, preExisting.LinkID)
 		return s.reconcileExistingFileLink(ctx, &parentLink, parentNodeKR, parentHashKey, preExisting, name, localSHA1)
 	}
+	if err := s.requireWrite(ctx); err != nil {
+		return "", "", nil, nil, err
+	}
 
 	nodeKey, nodePassphraseEnc, nodePassphraseSig, err := generateNodeKeys(parentNodeKR, s.defaultAddrKR)
 	if err != nil {
@@ -233,6 +239,7 @@ func (s *Session) createFileDraft(
 	res, err := s.c.CreateFile(ctx, s.mainShare.ShareID, req)
 	if err == nil {
 		// Happy path: brand-new file draft created.
+		s.noteDraft(res.ID)
 		return res.ID, res.RevisionID, sessionKey, nodeKR, nil
 	}
 
@@ -301,6 +308,9 @@ func (s *Session) reconcileExistingFileLink(
 ) (string, string, *crypto.SessionKey, *crypto.KeyRing, error) {
 	// ---- Draft ghost: DeleteChildren works for this state ----
 	if existingLink.State == proton.LinkStateDraft {
+		if !s.mayDropDraft(existingLink.LinkID, existingLink.SignatureEmail, existingLink.CreateTime) {
+			return "", "", nil, nil, ErrUploadInProgress
+		}
 		log.Printf("[proton-native] permanently deleting draft ghost %s", existingLink.LinkID)
 		if delErr := s.c.DeleteChildren(ctx, s.mainShare.ShareID, existingLink.ParentLinkID, existingLink.LinkID); delErr != nil {
 			return "", "", nil, nil, delErr
@@ -312,6 +322,9 @@ func (s *Session) reconcileExistingFileLink(
 	// ---- Trashed / Deleted ghost: actionable failure, no retry ----
 	if existingLink.State == proton.LinkStateTrashed || existingLink.State == proton.LinkStateDeleted {
 		s.warnGhostBlocker(existingLink.LinkID, name, existingLink.State)
+		if s.isView() {
+			return "", "", nil, nil, fmt.Errorf("upload blocked: %q has a trashed copy in the shared folder (linkID=%s) occupying the name slot; its owner has to empty their Proton Drive trash", name, existingLink.LinkID)
+		}
 		return "", "", nil, nil, fmt.Errorf(
 			"upload blocked: %q has a trashed copy on Proton (linkID=%s) occupying the name slot; empty your Proton Drive trash at https://drive.proton.me and retry",
 			name, existingLink.LinkID,
@@ -406,6 +419,7 @@ func (s *Session) createFreshFileDraft(
 	if err != nil {
 		return "", "", nil, nil, err
 	}
+	s.noteDraft(res.ID)
 	return res.ID, res.RevisionID, sessionKey, nodeKR, nil
 }
 
@@ -534,6 +548,9 @@ func (s *Session) findAnyChildFileByName(ctx context.Context, parentLinkID, name
 // Returns (revisionID, needRetry, error).
 func (s *Session) handleRevisionConflict(ctx context.Context, link *extras.Link) (string, bool, error) {
 	linkID := link.LinkID
+	if err := s.requireWrite(ctx); err != nil {
+		return "", false, err
+	}
 
 	revisions, err := s.c.ListRevisions(ctx, s.mainShare.ShareID, linkID)
 	if err != nil {
@@ -544,6 +561,9 @@ func (s *Session) handleRevisionConflict(ctx context.Context, link *extras.Link)
 	var draftRevID string
 	for i := range revisions {
 		if revisions[i].State == proton.RevisionStateDraft {
+			if !s.mayDropDraft(revisions[i].ID, revisions[i].SignatureEmail, revisions[i].CreateTime) {
+				return "", false, ErrUploadInProgress
+			}
 			draftRevID = revisions[i].ID
 			break
 		}
@@ -578,6 +598,7 @@ func (s *Session) handleRevisionConflict(ctx context.Context, link *extras.Link)
 		return "", false, err
 	}
 
+	s.noteDraft(newRev.ID)
 	log.Printf("[proton-native] created new revision %s on existing file %s", newRev.ID, linkID)
 	return newRev.ID, false, nil
 }

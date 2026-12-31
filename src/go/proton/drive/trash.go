@@ -35,6 +35,12 @@ func (s *Session) TrashLink(ctx context.Context, linkID string) error {
 	if linkID == "" {
 		return errors.New("link ID is empty")
 	}
+	if linkID == s.RootLinkID() {
+		return ErrLinkHasNoParent
+	}
+	if err := s.requireWrite(ctx); err != nil {
+		return err
+	}
 	link, err := s.c.GetLink(ctx, s.mainShare.ShareID, linkID)
 	if err != nil {
 		return err

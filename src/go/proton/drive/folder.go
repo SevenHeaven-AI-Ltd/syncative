@@ -333,6 +333,10 @@ func (s *Session) refreshLink(ctx context.Context, linkID string) (extras.Link, 
 	if err != nil {
 		return link, err
 	}
+	if s.isView() && linkID == s.RootLinkID() {
+		// The shared folder is the top of its view, whatever folder of the owner's drive holds it: its key and name are encrypted to the share's key.
+		link.ParentLinkID = ""
+	}
 	s.cacheLink(link)
 	return link, nil
 }

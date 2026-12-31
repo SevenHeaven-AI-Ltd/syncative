@@ -2,6 +2,8 @@
 //
 // The remote's session is the config option "session", like the token of rclone's OAuth backends: the backend resumes it on first use and writes renewed tokens back (sessions.go). Every call looks the session up anew, so a new sign-in takes effect without recreating the backend.
 //
+// Folders that other accounts share with this one are below "Shared with me" (shared.go).
+//
 // Paths become link IDs through rclone's directory cache for folders, and by listing the folder for files. The volume's event log answers Syncative's change query (src/go/rclone/changes/changes.go) by link ID, so the sync places each change by the IDs it recorded.
 package rclonefs
 
@@ -67,6 +69,7 @@ type Fs struct {
 	dirCache *dircache.DirCache
 	recent   *listings
 	files    *filePaths
+	shared   *sharedList
 }
 
 // filePaths remembers where listed files lie once a mount follows the event log (ChangesStartToken): the log names a file by its link ID and its new parent only, and the VFS has to forget the folder it left too. The directory cache does the same for folders.
@@ -195,7 +198,9 @@ func (f *Fs) child(ctx context.Context, sess *drive.Session, dirID, name string,
 type Object struct {
 	fs     *Fs
 	remote string
-	item   drive.Item
+	// share holds the file, "" in the account's own drive.
+	share string
+	item  drive.Item
 
 	// attrsMu guards attrs, the revision's extended attributes once fetched.
 	attrsMu sync.Mutex
@@ -213,7 +218,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 	root = strings.Trim(path.Clean("/"+root), "/")
-	f := &Fs{name: name, root: root, opt: *opt, recent: &listings{byDir: map[string]listing{}}, files: &filePaths{byID: map[string]string{}}}
+	f := &Fs{name: name, root: root, opt: *opt, recent: &listings{byDir: map[string]listing{}}, files: &filePaths{byID: map[string]string{}}, shared: &sharedList{}}
 	f.features = (&fs.Features{
 		CanHaveEmptyDirectories: true,
 		ReadMimeType:            true,
@@ -271,70 +276,86 @@ func (f *Fs) Hashes() hash.Set { return hash.Set(hash.SHA1) }
 func (f *Fs) DirCacheFlush() {
 	f.dirCache.ResetRoot()
 	f.recent.clear()
+	f.shared.clear()
 }
 
-func (f *Fs) newObject(remote string, item drive.Item) *Object {
-	return &Object{fs: f, remote: remote, item: item}
+func (f *Fs) newObject(remote, share string, item drive.Item) *Object {
+	return &Object{fs: f, remote: remote, share: share, item: item}
 }
 
 // List the items in folder `dir`.
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
-	sess, err := f.session()
-	if err != nil {
-		return nil, err
-	}
 	dirID, err := f.dirCache.FindDir(ctx, dir, false)
 	if err != nil {
 		return nil, err
 	}
-	items, err := f.children(ctx, sess, dirID, true)
+	if dirID == sharedWithMeID {
+		return f.listShared(ctx, dir)
+	}
+	loc, err := f.locate(ctx, dirID)
 	if err != nil {
 		return nil, err
+	}
+	if err := loc.stillShared(ctx); err != nil {
+		return nil, err
+	}
+	items, err := f.children(ctx, loc.sess, loc.linkID, true)
+	if err != nil {
+		return nil, loc.notFoundIfRefused(err)
 	}
 	entries := make(fs.DirEntries, 0, len(items))
 	for _, item := range items {
 		remote := path.Join(dir, f.opt.Enc.ToStandardName(item.Name))
 		if item.IsDir() {
-			f.dirCache.Put(remote, item.Link.LinkID)
+			f.dirCache.Put(remote, folderID(loc.share, item.Link.LinkID))
 			entries = append(entries, fs.NewDir(remote, item.ModTime()).SetID(item.Link.LinkID))
 			continue
 		}
 		f.files.put(item.Link.LinkID, remote)
-		entries = append(entries, f.newObject(remote, item))
+		entries = append(entries, f.newObject(remote, loc.share, item))
 	}
 	return entries, nil
 }
 
 // FindLeaf finds folder `leaf` in folder `pathID`, for the directory cache.
 func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (string, bool, error) {
-	sess, err := f.session()
+	if pathID == sharedWithMeID {
+		return f.findShared(ctx, leaf)
+	}
+	loc, err := f.locate(ctx, pathID)
 	if err != nil {
 		return "", false, err
 	}
-	item, err := f.child(ctx, sess, pathID, f.opt.Enc.FromStandardName(leaf), true)
-	if err != nil || item == nil {
-		return "", false, err
+	item, err := f.child(ctx, loc.sess, loc.linkID, f.opt.Enc.FromStandardName(leaf), true)
+	if err != nil {
+		return "", false, loc.notFoundIfRefused(err)
 	}
-	return item.Link.LinkID, true, nil
+	if item == nil {
+		// A folder of that name in the account's own drive goes first.
+		if leaf == SharedWithMe && loc.share == "" && loc.linkID == loc.sess.RootLinkID() {
+			return sharedWithMeID, true, nil
+		}
+		return "", false, nil
+	}
+	return folderID(loc.share, item.Link.LinkID), true, nil
 }
 
 // CreateDir makes folder `leaf` in folder `pathID`, for the directory cache.
 func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (string, error) {
-	sess, err := f.session()
+	loc, err := f.locate(ctx, pathID)
 	if err != nil {
 		return "", err
 	}
-	id, err := sess.CreateFolder(ctx, pathID, f.opt.Enc.FromStandardName(leaf))
+	id, err := loc.sess.CreateFolder(ctx, loc.linkID, f.opt.Enc.FromStandardName(leaf))
 	f.recent.clear()
-	return id, err
+	if err != nil {
+		return "", err
+	}
+	return folderID(loc.share, id), nil
 }
 
 // NewObject finds the file at `remote`, fresh from its folder's listing.
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	sess, err := f.session()
-	if err != nil {
-		return nil, err
-	}
 	leaf, dirID, err := f.dirCache.FindPath(ctx, remote, false)
 	if err != nil {
 		if errors.Is(err, fs.ErrorDirNotFound) {
@@ -342,14 +363,22 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		}
 		return nil, err
 	}
-	item, err := f.child(ctx, sess, dirID, f.opt.Enc.FromStandardName(leaf), false)
+	if dirID == sharedWithMeID {
+		// Only folders are there.
+		return nil, fs.ErrorObjectNotFound
+	}
+	loc, err := f.locate(ctx, dirID)
+	if err != nil {
+		return nil, err
+	}
+	item, err := f.child(ctx, loc.sess, loc.linkID, f.opt.Enc.FromStandardName(leaf), false)
 	if err != nil {
 		return nil, err
 	}
 	if item == nil {
 		return nil, fs.ErrorObjectNotFound
 	}
-	return f.newObject(remote, *item), nil
+	return f.newObject(remote, loc.share, *item), nil
 }
 
 // Put uploads a file, as a new revision when it exists.
@@ -368,7 +397,11 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 
 // Mkdir makes folder `dir` and the folders above it.
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-	_, err := f.dirCache.FindDir(ctx, dir, true)
+	id, err := f.dirCache.FindDir(ctx, dir, true)
+	if err == nil && id == sharedWithMeID {
+		// A real folder of that name would hide the shared ones.
+		return errSharedLevel
+	}
 	return err
 }
 
@@ -383,10 +416,6 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 }
 
 func (f *Fs) trashDir(ctx context.Context, dir string, onlyEmpty bool) error {
-	sess, err := f.session()
-	if err != nil {
-		return err
-	}
 	if dir == "" && f.root == "" {
 		return errors.New("can't remove the drive's root")
 	}
@@ -394,8 +423,15 @@ func (f *Fs) trashDir(ctx context.Context, dir string, onlyEmpty bool) error {
 	if err != nil {
 		return err
 	}
+	loc, err := f.locate(ctx, dirID)
+	if err != nil {
+		return err
+	}
+	if loc.isShareRoot() {
+		return errSharedRoot
+	}
 	if onlyEmpty {
-		children, err := f.children(ctx, sess, dirID, true)
+		children, err := f.children(ctx, loc.sess, loc.linkID, true)
 		if err != nil {
 			return err
 		}
@@ -403,7 +439,7 @@ func (f *Fs) trashDir(ctx context.Context, dir string, onlyEmpty bool) error {
 			return fs.ErrorDirectoryNotEmpty
 		}
 	}
-	err = sess.TrashLink(ctx, dirID)
+	err = loc.sess.TrashLink(ctx, loc.linkID)
 	f.recent.clear()
 	if err != nil {
 		return err
@@ -418,29 +454,33 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if !ok || srcObj.fs.name != f.name {
 		return nil, fs.ErrorCantMove
 	}
-	sess, err := f.session()
-	if err != nil {
-		return nil, err
-	}
 	leaf, dirID, err := f.dirCache.FindPath(ctx, remote, true)
 	if err != nil {
 		return nil, err
 	}
+	loc, err := f.locate(ctx, dirID)
+	if err != nil {
+		return nil, err
+	}
+	if loc.share != srcObj.share {
+		// Proton moves only within a drive; rclone copies instead.
+		return nil, fs.ErrorCantMove
+	}
 	id := srcObj.item.Link.LinkID
-	err = sess.Move(ctx, id, dirID, f.opt.Enc.FromStandardName(leaf))
+	err = loc.sess.Move(ctx, id, loc.linkID, f.opt.Enc.FromStandardName(leaf))
 	srcObj.fs.recent.update(srcObj.item.Link.ParentLinkID, nil, id)
 	if err != nil {
 		return nil, err
 	}
-	item, err := sess.ItemByID(ctx, id)
+	item, err := loc.sess.ItemByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if item == nil {
 		return nil, fs.ErrorObjectNotFound
 	}
-	f.recent.update(dirID, item, "")
-	return f.newObject(remote, *item), nil
+	f.recent.update(loc.linkID, item, "")
+	return f.newObject(remote, loc.share, *item), nil
 }
 
 // DirMove moves (and renames) folder `srcRemote` of `src` to `dstRemote`.
@@ -449,15 +489,25 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if !ok || srcFs.name != f.name {
 		return fs.ErrorCantDirMove
 	}
-	sess, err := f.session()
-	if err != nil {
-		return err
-	}
 	srcID, _, _, dstDirID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
 	if err != nil {
 		return err
 	}
-	err = sess.Move(ctx, srcID, dstDirID, f.opt.Enc.FromStandardName(dstLeaf))
+	from, err := f.locate(ctx, srcID)
+	if err != nil {
+		return err
+	}
+	if from.isShareRoot() {
+		return errSharedRoot
+	}
+	to, err := f.locate(ctx, dstDirID)
+	if err != nil {
+		return err
+	}
+	if from.share != to.share {
+		return fs.ErrorCantDirMove
+	}
+	err = to.sess.Move(ctx, from.linkID, to.linkID, f.opt.Enc.FromStandardName(dstLeaf))
 	srcFs.recent.clear()
 	f.recent.clear()
 	if err != nil {
@@ -539,7 +589,7 @@ func (o *Object) fileAttrs(ctx context.Context) (*drive.FileAttrs, error) {
 	if o.attrs != nil {
 		return o.attrs, nil
 	}
-	sess, err := o.fs.session()
+	sess, err := o.fs.driveOf(ctx, o.share)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +623,7 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 
 // Open reads the file, from the offset and to the end a seek or range option gives.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	sess, err := o.fs.session()
+	sess, err := o.fs.driveOf(ctx, o.share)
 	if err != nil {
 		return nil, err
 	}
@@ -603,11 +653,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 
 // Update uploads `in` as the file's new content: a new revision, or the file itself when it is new.
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
-	sess, err := o.fs.session()
+	leaf, dirID, err := o.fs.dirCache.FindPath(ctx, o.remote, true)
 	if err != nil {
 		return err
 	}
-	leaf, dirID, err := o.fs.dirCache.FindPath(ctx, o.remote, true)
+	loc, err := o.fs.locate(ctx, dirID)
 	if err != nil {
 		return err
 	}
@@ -622,19 +672,20 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return sum, err
 		}
 	}
-	id, err := sess.Upload(ctx, dirID, o.fs.opt.Enc.FromStandardName(leaf), in, src.ModTime(ctx), localSHA1)
+	id, err := loc.sess.Upload(ctx, loc.linkID, o.fs.opt.Enc.FromStandardName(leaf), in, src.ModTime(ctx), localSHA1)
 	if err != nil {
 		return err
 	}
-	item, err := sess.ItemByID(ctx, id)
+	item, err := loc.sess.ItemByID(ctx, id)
 	if err != nil {
 		return err
 	}
 	if item == nil {
 		return fs.ErrorObjectNotFound
 	}
-	o.fs.recent.update(dirID, item, "")
+	o.fs.recent.update(loc.linkID, item, "")
 	o.attrsMu.Lock()
+	o.share = loc.share
 	o.item = *item
 	o.attrs = nil
 	o.attrsMu.Unlock()
@@ -643,7 +694,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 // Remove moves the file to Proton's trash.
 func (o *Object) Remove(ctx context.Context) error {
-	sess, err := o.fs.session()
+	sess, err := o.fs.driveOf(ctx, o.share)
 	if err != nil {
 		return err
 	}
@@ -654,7 +705,7 @@ func (o *Object) Remove(ctx context.Context) error {
 
 // Untrash takes link `id` out of Proton's trash, back where it was, for the network drive's trash (src/go/rclone/trash/trashbin.go).
 func (f *Fs) Untrash(ctx context.Context, id string) error {
-	sess, err := f.session()
+	sess, _, err := f.rootDrive(ctx)
 	if err != nil {
 		return err
 	}
@@ -666,21 +717,38 @@ func (f *Fs) Untrash(ctx context.Context, id string) error {
 
 // ChangesRoot returns the link ID of folder `dir`, for the change query.
 func (f *Fs) ChangesRoot(ctx context.Context, dir string) (string, error) {
-	return f.dirCache.FindDir(ctx, dir, false)
+	id, err := f.dirCache.FindDir(ctx, dir, false)
+	if err != nil {
+		return "", err
+	}
+	if id == sharedWithMeID {
+		return "", errSharedLevel
+	}
+	_, linkID := splitFolderID(id)
+	return linkID, nil
 }
 
-// LatestItemEvent is the volume's event log as it stands now.
+// LatestItemEvent is the event log of the volume holding the backend's root as it stands now.
 func (f *Fs) LatestItemEvent(ctx context.Context) (string, error) {
-	sess, err := f.session()
+	sess, _, err := f.rootDrive(ctx)
 	if err != nil {
 		return "", err
 	}
 	return sess.LatestEventID(ctx)
 }
 
-// ItemChangesSince returns the links that changed after `event`.
+// ItemChangesSince returns the links of the volume holding the backend's root that changed after `event`.
 func (f *Fs) ItemChangesSince(ctx context.Context, event string) (changes.ItemChanges, error) {
-	found, err := f.changesSince(ctx, event, nil)
+	_, share, err := f.rootDrive(ctx)
+	if err != nil {
+		return changes.ItemChanges{}, err
+	}
+	return f.itemChangesSince(ctx, share, event)
+}
+
+// itemChangesSince is ItemChangesSince for the drive of `share`, "" for the account's own.
+func (f *Fs) itemChangesSince(ctx context.Context, share, event string) (changes.ItemChanges, error) {
+	found, err := f.changesSince(ctx, share, event, nil)
 	if err != nil {
 		return changes.ItemChanges{}, err
 	}
@@ -698,9 +766,9 @@ func (f *Fs) ItemChangesSince(ctx context.Context, event string) (changes.ItemCh
 	return out, nil
 }
 
-// changesSince reads the event log after `event` and forgets what the changes leave stale: the kept listings, and the directory cache's entries of folders that moved or went, where their old paths would still lead. notify, when given, gets each path below the root that changed: where an item was and where it is now.
-func (f *Fs) changesSince(ctx context.Context, event string, notify func(string, fs.EntryType)) (*drive.Changes, error) {
-	sess, err := f.session()
+// changesSince reads the event log of the drive of `share` after `event` and forgets what the changes leave stale: the kept listings, and the directory cache's entries of folders that moved or went, where their old paths would still lead. notify, when given, gets each path below the root that changed: where an item was and where it is now.
+func (f *Fs) changesSince(ctx context.Context, share, event string, notify func(string, fs.EntryType)) (*drive.Changes, error) {
+	sess, err := f.driveOf(ctx, share)
 	if err != nil {
 		return nil, err
 	}
@@ -711,6 +779,7 @@ func (f *Fs) changesSince(ctx context.Context, event string, notify func(string,
 	if len(found.Changes) > 0 || found.Relist {
 		// Another client changed the drive: what the kept listings show may be gone.
 		f.recent.clear()
+		f.shared.clear()
 	}
 	type changed struct {
 		remote string
@@ -724,7 +793,7 @@ func (f *Fs) changesSince(ctx context.Context, event string, notify func(string,
 		var known bool
 		if c.IsDir {
 			kind = fs.EntryDirectory
-			old, known = f.dirCache.GetInv(c.LinkID)
+			old, known = f.dirCache.GetInv(folderID(share, c.LinkID))
 			if known {
 				flush = append(flush, old)
 			}
@@ -734,7 +803,7 @@ func (f *Fs) changesSince(ctx context.Context, event string, notify func(string,
 		if known {
 			paths = append(paths, changed{old, kind})
 		}
-		if parent, ok := f.dirCache.GetInv(c.ParentLinkID); ok && !c.Gone && c.Name != "" {
+		if parent, ok := f.dirCache.GetInv(folderID(share, c.ParentLinkID)); ok && !c.Gone && c.Name != "" {
 			remote := path.Join(parent, f.opt.Enc.ToStandardName(c.Name))
 			if !known || remote != old {
 				paths = append(paths, changed{remote, kind})
@@ -765,7 +834,11 @@ func (f *Fs) ChangesStartToken(ctx context.Context) (string, error) {
 
 // ChangesSince calls notify with the paths below the root that changed after event `token` and returns the event after them; "" when the log can't be followed from `token`. A network drive's pass asks it, for the mount to forget those paths (src/go/rclone/netdrive/poll.go).
 func (f *Fs) ChangesSince(ctx context.Context, notify func(string, fs.EntryType), token string) (string, error) {
-	found, err := f.changesSince(ctx, token, notify)
+	_, share, err := f.rootDrive(ctx)
+	if err != nil {
+		return "", err
+	}
+	found, err := f.changesSince(ctx, share, token, notify)
 	if err != nil {
 		return "", err
 	}
