@@ -248,7 +248,7 @@ impl SyncDir {
             .unwrap_or(remote_path)
     }
 
-    /// `other` is another folder of the same remote whose remote folder lies inside this one's. A network drive syncs nothing, so it neither holds nor is held in this sense: a synced folder around it syncs its files as usual.
+    /// `other` is another folder of the same remote whose remote folder lies inside this one's. A network drive syncs nothing, so it neither holds nor is held in this sense: a synced folder around it syncs its files as usual. Nor does the whole drive hold a folder shared with the user: its listing doesn't have it.
     pub fn contains(&self, other: &SyncDir) -> bool {
         other.id != self.id
             && other.remote_id == self.remote_id
@@ -256,6 +256,7 @@ impl SyncDir {
             && other.mode != SyncMode::NetworkDrive
             && if self.remote_path.is_empty() {
                 !other.remote_path.is_empty()
+                    && !super::remote::is_shared_with_me(&other.remote_path)
             } else {
                 other
                     .remote_path
@@ -547,5 +548,25 @@ mod tests {
         assert_eq!(dir("Docs").relative("Docs"), "Docs");
         assert_eq!(dir("Docs").relative("Documents/a.txt"), "Documents/a.txt");
         assert_eq!(dir("").relative("Docs/a.txt"), "Docs/a.txt");
+    }
+
+    #[test]
+    fn the_whole_drive_does_not_hold_folders_shared_by_others() {
+        let dir = |id: i32, remote_path: &str| SyncDir {
+            id: SyncDirId(id),
+            remote_id: RemoteId(1),
+            local_path: format!("/home/me/{id}"),
+            remote_path: remote_path.to_owned(),
+            mode: Default::default(),
+            rows_mode: Default::default(),
+            sync_deletions: false,
+            pending: None,
+        };
+        let shared = "Shared with me/Project (alice@example.com)";
+        assert!(dir(1, "").contains(&dir(2, "Docs")));
+        assert!(!dir(1, "").contains(&dir(2, shared)));
+        assert!(dir(1, shared).contains(&dir(2, &format!("{shared}/Notes"))));
+        // A folder of the user's own that happens to have the name.
+        assert!(dir(1, "").contains(&dir(2, "Shared with me/Project")));
     }
 }

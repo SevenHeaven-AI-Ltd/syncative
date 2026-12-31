@@ -60,6 +60,8 @@ pub struct Picker {
     pub error: Option<String>,
     /// A line under the title, e.g. what is being saved where.
     pub subtitle: Option<String>,
+    /// Offer the folders others share with the user, below [`SHARED_WITH_ME`](crate::domain::remote::SHARED_WITH_ME) at the top of the drive.
+    pub shared_with_me: bool,
 }
 
 impl Picker {
@@ -114,6 +116,7 @@ impl Picker {
             cancel: cancel_never(),
             error: None,
             subtitle: None,
+            shared_with_me: false,
         }
     }
 

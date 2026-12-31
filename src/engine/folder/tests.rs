@@ -2168,6 +2168,87 @@ fn a_missing_folder_is_created_for_the_first_sync() {
     assert_eq!(client.copy_to_remote_calls.lock().unwrap().len(), 1);
 }
 
+/// One pass over `remote_path` of a Proton remote with a local file, which was synced before or not.
+fn run_on_proton(
+    remote_path: &str,
+    synced_before: bool,
+    client: &FakeBackend,
+) -> (Outcome, Vec<SyncEvent>, bool) {
+    let tmp = TempDir::new("sync_shared");
+    let local = tmp.path.join("x.jpg");
+    fs::write(&local, b"local").unwrap();
+    touch_mtime(&local, 1_700_000_000);
+    let repo = FakeRepo::new();
+    if synced_before {
+        repo.insert_item(
+            SyncDirId(1),
+            local.to_str().unwrap(),
+            &format!("{remote_path}/x.jpg"),
+            1_700_000_000,
+            1_700_000_000,
+        );
+    }
+    let mut r = remote(1, "TestRemote");
+    r.provider_kind = Some(crate::domain::remote::ProviderKind::ProtonDrive);
+    let sd = sync_dir(1, 1, tmp.as_str(), remote_path);
+    let captured: Mutex<Vec<SyncEvent>> = Mutex::new(Vec::new());
+    let outcome = run(
+        &r,
+        &sd,
+        &repo,
+        client,
+        &[],
+        &[],
+        |e| captured.lock().unwrap().push(e),
+        &cancel_never(),
+        |_| false,
+        false,
+    );
+    (outcome, captured.into_inner().unwrap(), local.exists())
+}
+
+/// A folder somebody else shares can't be created by the sync, so it stops also when it was never synced.
+#[test]
+fn a_shared_folder_that_is_gone_stops_and_is_not_created() {
+    let path = "Shared with me/Project (alice@example.com)";
+    for synced_before in [true, false] {
+        let client = FakeBackend::default();
+        client.set_list(path, Err("directory not found: 2501".to_owned()));
+        let (outcome, events, local_kept) = run_on_proton(path, synced_before, &client);
+        assert_eq!(outcome, Outcome::Aborted);
+        assert!(
+            matches!(errors(&events).as_slice(), [SyncError::General(_, msg)] if msg == "Remote folder not found"),
+            "{:?}",
+            errors(&events)
+        );
+        assert!(local_kept);
+        assert!(client.mkdir_calls.lock().unwrap().is_empty());
+        assert!(client.copy_to_remote_calls.lock().unwrap().is_empty());
+    }
+}
+
+/// "Shared with me" as one sync folder would download everything and delete it again when a share ends.
+#[test]
+fn all_shared_folders_together_are_not_synced() {
+    let client = FakeBackend::default();
+    client.set_list("", Ok(vec![remote_item("Docs", true, 1_700_000_000)]));
+    client.set_list("Shared with me", Ok(Vec::new()));
+    let (outcome, events, local_kept) = run_on_proton("Shared with me", true, &client);
+    assert_eq!(outcome, Outcome::Aborted, "{:?}", errors(&events));
+    assert!(local_kept);
+    assert_eq!(client.list_calls.lock().unwrap().as_slice(), [""]);
+
+    // A folder of the user's own by that name syncs as any other.
+    let client = FakeBackend::default();
+    client.set_list(
+        "",
+        Ok(vec![remote_item("Shared with me", true, 1_700_000_000)]),
+    );
+    client.set_list("Shared with me", Ok(Vec::new()));
+    let (outcome, events, _) = run_on_proton("Shared with me", false, &client);
+    assert_eq!(outcome, Outcome::Synced, "{:?}", errors(&events));
+}
+
 /// An existing folder emptied on the remote is no missing folder.
 #[test]
 fn an_emptied_folder_is_not_reported_missing() {

@@ -9,7 +9,7 @@ use iced::{Task, widget::text_editor};
 use crate::{
     domain::{
         ports::Repository,
-        remote::RemoteId,
+        remote::{RemoteId, SHARED_WITH_ME, is_shared_with_me},
         sync::{NestedFilter, SyncDir, SyncDirExclusion, SyncDirExclusionId, SyncDirId, SyncMode},
     },
     engine::Command,
@@ -309,14 +309,10 @@ impl SyncativeApp {
         let (local, remote) = self.sync_dir_drafts.get(&id).cloned().unwrap_or_default();
         let picked = self.add_folder_mode;
         let mode = picked.mode;
-        let Some(remote_name) = self
-            .remotes
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.name.clone())
-        else {
+        let Some(remote_of_dir) = self.remotes.iter().find(|r| r.id == id).cloned() else {
             return Task::none();
         };
+        let remote_name = remote_of_dir.name.clone();
         // An Android network drive has no local folder, only a stand-in path (see `SyncDir::android_drive_path`).
         let android_drive = mode == SyncMode::NetworkDrive && cfg!(target_os = "android");
         let local = if android_drive {
@@ -379,15 +375,26 @@ impl SyncativeApp {
                     {
                         return Err(reason);
                     }
+                    let cancel = crate::domain::ports::cancel_never();
+                    if crate::engine::folder::is_shared_level(
+                        &remote_of_dir,
+                        &remote_for_mk,
+                        rclone.as_ref(),
+                        &cancel,
+                    )? {
+                        return Err(format!(
+                            "Choose one of the folders in \"{SHARED_WITH_ME}\", each is synced on its own."
+                        ));
+                    }
                     if !android_drive {
                         std::fs::create_dir_all(&local_for_mk)
                             .map_err(|e| format!("Couldn't create {local_for_mk}: {e}"))?;
                     }
-                    let _ = rclone.mkdir(
-                        &remote_name,
-                        &remote_for_mk,
-                        &crate::domain::ports::cancel_never(),
-                    );
+                    let made = rclone.mkdir(&remote_name, &remote_for_mk, &cancel);
+                    if is_shared_with_me(&remote_for_mk) {
+                        // The sync can't create a folder that somebody else shares, so it has to be there.
+                        made.map_err(|e| format!("Couldn't open {remote_for_mk}: {e}"))?;
+                    }
                     Ok::<(), String>(())
                 })
                 .await

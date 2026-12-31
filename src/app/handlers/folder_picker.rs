@@ -8,6 +8,7 @@ use iced_fabi::{Entry, NodeId, Outcome};
 use crate::{
     domain::{
         ports::{BackendClient, Cancel},
+        remote::{ProviderKind, SHARED_WITH_ME},
         sync::{ListFilter, SyncDirId},
     },
     engine::folder::nomedia,
@@ -69,6 +70,11 @@ impl SyncativeApp {
             base,
             preselected,
         );
+        // An exclusion stays inside its sync folder, and what others share isn't in the drive's listing.
+        picker.shared_with_me = picker.target == Target::AddFolder
+            && self
+                .selected_remote()
+                .is_some_and(|r| r.provider_kind == Some(ProviderKind::ProtonDrive));
         let outcome = picker.browser.open();
         let task = self.list_for_picker(&picker, outcome);
         self.folder_picker = Some(picker);
@@ -216,10 +222,11 @@ impl SyncativeApp {
         } else {
             format!("{parent_path}/{name}")
         };
-        let (client, cancel, generation) = (
+        let (client, cancel, generation, shared) = (
             self.rclone.clone(),
             picker.cancel.clone(),
             picker.generation,
+            picker.shared_with_me,
         );
         Task::perform(
             async move {
@@ -229,6 +236,7 @@ impl SyncativeApp {
                         client.as_ref(),
                         &remote,
                         &parent_path,
+                        shared,
                         &cancel,
                     ))
                 })
@@ -309,9 +317,13 @@ impl SyncativeApp {
         let generation = picker.generation;
         let listing: Box<dyn FnOnce() -> Result<Vec<Entry>, String> + Send> = match &picker.source {
             Source::Remote(remote) => {
-                let (client, remote, cancel) =
-                    (self.rclone.clone(), remote.clone(), picker.cancel.clone());
-                Box::new(move || remote_folders(client.as_ref(), &remote, &path, &cancel))
+                let (client, remote, cancel, shared) = (
+                    self.rclone.clone(),
+                    remote.clone(),
+                    picker.cancel.clone(),
+                    picker.shared_with_me,
+                );
+                Box::new(move || remote_folders(client.as_ref(), &remote, &path, shared, &cancel))
             }
             Source::Local => Box::new(move || local_folders(Path::new(&path))),
         };
@@ -326,22 +338,24 @@ impl SyncativeApp {
     }
 }
 
-/// The folders directly inside `path` on a remote.
+/// The folders directly inside `path` on a remote. With `shared`, the top of the drive also has the folder that leads to what others share with the user, unless a folder of their own has its name.
 fn remote_folders(
     backend: &dyn BackendClient,
     remote: &str,
     path: &str,
+    shared: bool,
     cancel: &Cancel,
 ) -> Result<Vec<Entry>, String> {
-    backend
-        .list(remote, path, false, ListFilter::Dirs, cancel)
-        .map(|items| {
-            items
-                .into_iter()
-                .filter(|item| item.is_dir)
-                .map(|item| Entry::folder(item.name).modified(item.mod_time.unix_timestamp()))
-                .collect()
-        })
+    let items = backend.list(remote, path, false, ListFilter::Dirs, cancel)?;
+    let mut entries: Vec<Entry> = items
+        .into_iter()
+        .filter(|item| item.is_dir)
+        .map(|item| Entry::folder(item.name).modified(item.mod_time.unix_timestamp()))
+        .collect();
+    if shared && path.is_empty() && !entries.iter().any(|e| e.name == SHARED_WITH_ME) {
+        entries.push(Entry::folder(SHARED_WITH_ME));
+    }
+    Ok(entries)
 }
 
 /// The folders directly inside `dir` on this device; one without a subfolder of its own is marked empty, so the tree shows it without an expand caret.
@@ -376,5 +390,35 @@ fn has_subfolder(dir: &Path) -> bool {
             .flatten()
             .any(|entry| entry.file_type().is_ok_and(|t| t.is_dir())),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::ports::cancel_never,
+        test_support::{FakeBackend, remote_item},
+    };
+
+    #[test]
+    fn the_top_of_a_proton_drive_leads_to_what_others_share() {
+        let folder = |name: &str| remote_item(name, true, 1_700_000_000);
+        let names = |backend: &FakeBackend, path: &str, shared: bool| -> Vec<String> {
+            remote_folders(backend, "P", path, shared, &cancel_never())
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect()
+        };
+        let backend = FakeBackend::default();
+        backend.set_list("", Ok(vec![folder("Docs")]));
+        backend.set_list("Docs", Ok(vec![folder("Taxes")]));
+        assert_eq!(names(&backend, "", true), ["Docs", SHARED_WITH_ME]);
+        assert_eq!(names(&backend, "", false), ["Docs"]);
+        assert_eq!(names(&backend, "Docs", true), ["Taxes"]);
+        // A folder of the user's own by that name isn't shown twice.
+        backend.set_list("", Ok(vec![folder(SHARED_WITH_ME)]));
+        assert_eq!(names(&backend, "", true), [SHARED_WITH_ME]);
     }
 }

@@ -11,7 +11,7 @@ use super::local_names;
 use crate::{
     domain::{
         ports::{BackendClient, Cancel, Repository},
-        remote::{ProviderKind, Remote},
+        remote::{ProviderKind, Remote, SHARED_WITH_ME, is_shared_root, is_shared_with_me},
         sync::{ListFilter, NestedFilter, RemoteItem, SyncDir, SyncItem},
     },
     engine::folder::nomedia,
@@ -171,6 +171,13 @@ impl Snapshot {
             .map(|r| (r.remote_path.clone(), r))
             .collect();
 
+        if is_shared_level(remote, &sync_dir.remote_path, client, cancel)? {
+            // Synced as one folder, a share its owner withdraws would read as deleted.
+            return Err(tr::tr!(
+                "Choose one of the folders in \"Shared with me\" instead of all of them"
+            ));
+        }
+
         // 2. The remote side: from the database plus what changed, or one full listing (see `remote_view`). A missing root folder is created for a first sync and stops a synced folder with an error (see `missing_root`).
         let list = || -> Result<Vec<RemoteItem>, String> {
             match client.list(
@@ -184,6 +191,8 @@ impl Snapshot {
                 Ok(items)
                     if items.is_empty()
                         && !sync_dir.remote_path.is_empty()
+                        // Listing a shared folder itself already tells whether it is still there.
+                        && !is_shared_root(&sync_dir.remote_path)
                         && matches!(
                             client.stat(&remote.name, &sync_dir.remote_path, cancel),
                             Ok(None)
@@ -252,7 +261,7 @@ impl Snapshot {
     }
 }
 
-/// The sync folder's own folder is missing on the remote. Never synced: create it, the local files go up into it. Synced before: the user renamed, moved or deleted it there, and an empty listing would read as every file deleted (a file alone in its subfolder has no sibling to prove otherwise), so the folder stops with an error and nothing changes on either side.
+/// The sync folder's own folder is missing on the remote. Never synced: create it, the local files go up into it. Synced before: the user renamed, moved or deleted it there, and an empty listing would read as every file deleted (a file alone in its subfolder has no sibling to prove otherwise), so the folder stops with an error and nothing changes on either side. A folder somebody else shares with the user can't be created in either case.
 fn missing_root(
     remote: &Remote,
     sync_dir: &SyncDir,
@@ -261,7 +270,7 @@ fn missing_root(
     err: &str,
     cancel: &Cancel,
 ) -> Result<Vec<RemoteItem>, String> {
-    if !db.is_empty() {
+    if !db.is_empty() || is_shared_with_me(&sync_dir.remote_path) {
         eprintln!(
             "sync: STOP for remote='{}' dir='{}' — the remote folder is gone ({err}), but {} item(s) were synced with it; nothing is changed until it is back.",
             remote.name,
@@ -278,6 +287,20 @@ fn missing_root(
         let _ = client.mkdir(&remote.name, &sync_dir.remote_path, cancel);
     }
     Ok(Vec::new())
+}
+
+/// Whether `remote_path` is the level above the folders others share with the user ([`SHARED_WITH_ME`]), and not a folder of the user's own by that name, which goes first. Only a Proton remote with exactly that path costs a request.
+pub(crate) fn is_shared_level(
+    remote: &Remote,
+    remote_path: &str,
+    client: &dyn BackendClient,
+    cancel: &Cancel,
+) -> Result<bool, String> {
+    if remote.provider_kind != Some(ProviderKind::ProtonDrive) || remote_path != SHARED_WITH_ME {
+        return Ok(false);
+    }
+    let top = client.list(&remote.name, "", false, ListFilter::Dirs, cancel)?;
+    Ok(!top.iter().any(|item| item.name == SHARED_WITH_ME))
 }
 
 pub(super) fn is_directory_missing_error(err: &str) -> bool {

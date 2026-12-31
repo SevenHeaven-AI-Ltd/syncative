@@ -33,6 +33,7 @@ pub(crate) mod place;
 mod planner;
 mod remote_view;
 mod snapshot;
+pub(crate) use snapshot::is_shared_level;
 
 #[cfg(test)]
 mod remote_view_tests;

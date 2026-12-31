@@ -107,6 +107,37 @@ impl ProviderKind {
     }
 }
 
+/// The folder at the top of a Proton Drive below which the backend offers the folders other accounts share with this one, as `Shared with me/<name> (<owner's address>)` (`src/go/proton/rclonefs/shared.go`, which has the same name). It is only a path: no listing of the drive holds it.
+pub const SHARED_WITH_ME: &str = "Shared with me";
+
+/// The name of the shared folder a path below [`SHARED_WITH_ME`] leads into, and the rest of the path. `None` for a path in the user's own drive, also in a real folder of that name: only the names of shared folders give their owner's address.
+fn shared_folder(remote_path: &str) -> Option<(&str, Option<&str>)> {
+    let below = remote_path
+        .strip_prefix(SHARED_WITH_ME)?
+        .strip_prefix('/')?;
+    let (name, rest) = match below.split_once('/') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (below, None),
+    };
+    // Two of the same name and owner end in ` [<start of the share's ID>]`.
+    let named = match name.strip_suffix(']') {
+        Some(cut) => cut.rsplit_once(" [")?.0,
+        None => name,
+    };
+    let owner = named.strip_suffix(')')?.rsplit_once(" (")?.1;
+    owner.contains('@').then_some((name, rest))
+}
+
+/// Whether `remote_path` is a folder somebody else shares with the user, or lies in one.
+pub fn is_shared_with_me(remote_path: &str) -> bool {
+    shared_folder(remote_path).is_some()
+}
+
+/// Whether `remote_path` is the shared folder itself.
+pub fn is_shared_root(remote_path: &str) -> bool {
+    shared_folder(remote_path).is_some_and(|(_, rest)| rest.is_none())
+}
+
 /// rclone's WebDAV vendors of the ownCloud products: Classic (ownCloud 10) and Infinite Scale.
 pub const OWNCLOUD_VENDOR: &str = "owncloud";
 pub const INFINITE_SCALE_VENDOR: &str = "infinitescale";
@@ -223,6 +254,29 @@ mod tests {
     }
 
     /// The mark comes from the provider kind at display time, never from the stored name, so it disappears with the kind's beta status.
+    #[test]
+    fn paths_of_shared_folders_are_known_by_their_owner() {
+        let project = "Shared with me/Project (alice@example.com)";
+        for root in [project, &format!("{project} [MDAxMi1z]")] {
+            assert!(is_shared_with_me(root) && is_shared_root(root), "{root}");
+            let inside = format!("{root}/Notes (old)/a");
+            assert!(
+                is_shared_with_me(&inside) && !is_shared_root(&inside),
+                "{inside}"
+            );
+        }
+        for own in [
+            "",
+            "Shared with me",
+            "Shared with me/Project",
+            "Shared with me/Project (old)",
+            "Docs/Project (alice@example.com)",
+            "Shared with me too/Project (alice@example.com)",
+        ] {
+            assert!(!is_shared_with_me(own) && !is_shared_root(own), "{own}");
+        }
+    }
+
     #[test]
     fn the_beta_mark_follows_the_provider_kind() {
         let nextcloud = remote_with(Some(ProviderKind::Nextcloud), Interval::FifteenSeconds);
